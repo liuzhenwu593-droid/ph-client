@@ -26,6 +26,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'models.dart';
+import 'ph_parse.dart' as direct;
 
 const String _base = 'https://www.pornhub.com';
 const String _userAgent =
@@ -50,20 +51,26 @@ Future<String> _getHtml(String url) async {
         .transform(utf8.decoder)
         .join()
         .timeout(const Duration(seconds: 30));
-    if (response.statusCode != HttpStatus.ok) {
-      throw ParseException('HTTP ${response.statusCode} from $url');
-    }
-    return body;
+    return direct.checkFetchedBody(
+      statusCode: response.statusCode,
+      body: body,
+      url: url,
+    );
+  } catch (e) {
+    final transient = direct.asTransientFetchError(e);
+    if (transient != null) throw transient;
+    rethrow;
   } finally {
     client.close();
   }
 }
 
-class ParseException implements Exception {
-  ParseException(this.message);
-  final String message;
-  @override
-  String toString() => 'ParseException: $message';
+/// Same failure type as the parser library's [direct.ParseException]:
+/// extending it keeps the shared retry helper's classification working
+/// for category-page failures too (a changed layout is a
+/// [ParseException] in either file).
+class ParseException extends direct.ParseException {
+  ParseException(super.message);
 }
 
 String _unescape(String s) {
@@ -156,33 +163,18 @@ Future<List<VideoItem>> directCategoryVideos(
   int categoryId, {
   int page = 1,
 }) async {
-  final html = await _getHtml('$_base/video?c=$categoryId&page=$page');
-  return parseSiteList(html);
+  return direct.fetchWithRetry(() async {
+    final html = await _getHtml('$_base/video?c=$categoryId&page=$page');
+    return parseSiteList(html);
+  }, retryParseErrors: true);
 }
 
 /// Category list (Webmasters JSON, 243 entries). Same source the backend
 /// /api/categories uses.
 Future<List<CategoryItem>> directCategories() async {
-  final client = HttpClient();
-  try {
-    final request = await client
-        .getUrl(Uri.parse('$_base/webmasters/categories'))
-        .timeout(const Duration(seconds: 30));
-    request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
-    request.headers.set(
-      HttpHeaders.cookieHeader,
-      'age_verified=1; accessAgeDisclaimerPH=1; '
-      'accessAgeDisclaimerUK=1; accessPH=1',
-    );
-    final response = await request.close().timeout(const Duration(seconds: 30));
-    final body = await response
-        .transform(utf8.decoder)
-        .join()
-        .timeout(const Duration(seconds: 30));
-    if (response.statusCode != HttpStatus.ok) {
-      throw ParseException('HTTP ${response.statusCode} from categories');
-    }
-    final data = jsonDecode(body);
+  return direct.fetchWithRetry(() async {
+    final body = await _getHtml('$_base/webmasters/categories');
+    final data = direct.decodeJsonBody(body);
     if (data is! Map || data['categories'] is! List) {
       throw ParseException('unexpected categories shape');
     }
@@ -191,7 +183,5 @@ Future<List<CategoryItem>> directCategories() async {
         .map(CategoryItem.fromJson)
         .where((c) => c.id != 0 && c.name.isNotEmpty)
         .toList();
-  } finally {
-    client.close();
-  }
+  });
 }

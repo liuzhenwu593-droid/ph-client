@@ -53,7 +53,7 @@ class _CategoriesPageState extends State<CategoriesPage> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _error = '分类加载失败：$e';
+        _error = e is ApiException ? e.message : '分类加载失败：$e';
         _isLoading = false;
       });
     }
@@ -199,7 +199,7 @@ class _CategoryVideosPageState extends State<CategoryVideosPage> {
       setState(() {
         _isLoading = false;
         _isLoadingMore = false;
-        _error = '加载失败：$e';
+        _error = e is ApiException ? e.message : '加载失败：$e';
       });
     }
   }

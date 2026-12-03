@@ -120,7 +120,7 @@ class _SearchPageState extends State<SearchPage> {
       setState(() {
         _isLoading = false;
         _isLoadingMore = false;
-        _error = '搜索失败：$e';
+        _error = e is ApiException ? e.message : '搜索失败：$e';
       });
     }
   }

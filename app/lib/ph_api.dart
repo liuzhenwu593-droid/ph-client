@@ -98,6 +98,23 @@ extension SearchOrderingApi on SearchOrdering {
   }
 }
 
+/// Turn a fetch/parse failure into the [ApiException] the pages show:
+/// the plain-words reason for transient failures (e.g. the server
+/// answered with a web page instead of data, or the connection
+/// dropped), '没有找到视频' for a valid no-videos answer, and the
+/// generic line for anything else. Never a raw exception type and
+/// never a bare '加载失败'.
+ApiException friendlyError(Object e) {
+  if (e is ApiException) return e;
+  if (e is direct.TransientFetchException) {
+    return ApiException('${e.message}，请重试');
+  }
+  if (e is direct.ApiNoVideosException) {
+    return ApiException('没有找到视频');
+  }
+  return ApiException('加载失败，请重试');
+}
+
 class PhApi {
   PhApi({String? backendUrl, PlaybackCache? cache})
     : _backendUrl = _clean(backendUrl),
@@ -190,9 +207,11 @@ class PhApi {
     // (verified live 2026-11-23); ordering=mostviewed alone returns 30
     // videos. Any API failure (2001, changed shape, network) falls
     // through to the mobile site home page below.
+    Object? lastError;
     try {
       items = await direct.directSearch('', page: page, period: '');
-    } catch (_) {
+    } catch (e) {
+      lastError = e;
       items = <VideoItem>[];
     }
     if (items.isEmpty) {
@@ -208,11 +227,18 @@ class PhApi {
           );
           items = sitePage.videos;
         }
-      } catch (_) {
-        // Both sources failed — friendly error below.
+      } catch (e) {
+        lastError = e;
       }
     }
-    if (items.isEmpty) throw ApiException('加载失败，请重试');
+    if (items.isEmpty) {
+      // Both sources failed: surface the real reason (e.g. the server
+      // answered with a web page, or the connection dropped) instead of
+      // hiding it behind a bare '加载失败'.
+      throw lastError == null
+          ? ApiException('加载失败，请重试')
+          : friendlyError(lastError);
+    }
     lists.put(key, items);
     return items;
   }
@@ -232,26 +258,30 @@ class PhApi {
       if (cached != null) return cached;
     }
     List<VideoItem> items;
-    if (usesBackend) {
-      try {
-        final encoded = Uri.encodeQueryComponent(query);
-        items = _videosFrom(
-          await _getBackendJson(
-            '/api/search?q=$encoded&page=$page&ordering=${ordering.apiValue}',
-          ),
-        );
-        // The backend is Webmasters-backed, and the API only honours
-        // mostviewed server-side — sort client-side like the fallback.
-        items = _sortedSearch(items, ordering);
-      } on ApiException {
-        items = await _siteSearchOrApi(
-          query,
-          page: page,
-          ordering: ordering,
-        );
+    try {
+      if (usesBackend) {
+        try {
+          final encoded = Uri.encodeQueryComponent(query);
+          items = _videosFrom(
+            await _getBackendJson(
+              '/api/search?q=$encoded&page=$page&ordering=${ordering.apiValue}',
+            ),
+          );
+          // The backend is Webmasters-backed, and the API only honours
+          // mostviewed server-side — sort client-side like the fallback.
+          items = _sortedSearch(items, ordering);
+        } on ApiException {
+          items = await _siteSearchOrApi(
+            query,
+            page: page,
+            ordering: ordering,
+          );
+        }
+      } else {
+        items = await _siteSearchOrApi(query, page: page, ordering: ordering);
       }
-    } else {
-      items = await _siteSearchOrApi(query, page: page, ordering: ordering);
+    } catch (e) {
+      throw friendlyError(e);
     }
     lists.put(key, items);
     return items;
@@ -336,7 +366,11 @@ class PhApi {
         // Fall through to direct parsing below.
       }
     }
-    return site.directCategories();
+    try {
+      return await site.directCategories();
+    } catch (e) {
+      throw friendlyError(e);
+    }
   }
 
   Future<List<VideoItem>> categoryVideos(
@@ -361,7 +395,11 @@ class PhApi {
         // Fall through to direct parsing below.
       }
     }
-    items = await site.directCategoryVideos(categoryId, page: page);
+    try {
+      items = await site.directCategoryVideos(categoryId, page: page);
+    } catch (e) {
+      throw friendlyError(e);
+    }
     lists.put(key, items);
     return items;
   }
@@ -408,8 +446,8 @@ class PhApi {
               urls: authorPage.previews,
             );
       }
-    } on direct.ParseException {
-      throw ApiException('加载失败，请重试');
+    } on direct.ParseException catch (e) {
+      throw friendlyError(e);
     }
     lists.put(key, items);
     return items;

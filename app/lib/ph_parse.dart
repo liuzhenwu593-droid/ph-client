@@ -60,6 +60,107 @@ class ApiNoVideosException extends ParseException {
   ApiNoVideosException(super.message);
 }
 
+/// A fetch failed in a way that is worth retrying: the connection
+/// dropped, the request timed out, or the server answered with the
+/// wrong kind of content (an HTML page where JSON was expected).
+/// The message is plain words for the user, not a raw exception.
+///
+/// It extends [ParseException] on purpose, so the existing
+/// `on ParseException` fall-through catches (site search -> API
+/// search, backend -> direct parsing) keep working for these too.
+class TransientFetchException extends ParseException {
+  TransientFetchException(super.message);
+}
+
+/// Map a raw fetch failure to the plain-words transient error, or null
+/// when it is not a transient failure (e.g. a changed page layout).
+/// Used by the shared fetch helpers so every list path names the same
+/// causes in the same words.
+TransientFetchException? asTransientFetchError(Object error) {
+  if (error is TransientFetchException) return error;
+  if (error is TimeoutException) {
+    return TransientFetchException('请求超时');
+  }
+  if (error is SocketException || error is HttpException) {
+    return TransientFetchException('连接断开');
+  }
+  if (error is FormatException) {
+    return TransientFetchException('服务器返回了网页不是数据');
+  }
+  return null;
+}
+
+/// Validate a fetched response: 5xx/429 and empty bodies are transient
+/// (the server is flaky — worth a retry); other non-200 statuses are
+/// plain [ParseException]s. Returns the body unchanged when it is fine.
+String checkFetchedBody({
+  required int statusCode,
+  required String body,
+  required String url,
+}) {
+  if (statusCode != HttpStatus.ok) {
+    if (statusCode >= 500 || statusCode == 429) {
+      throw TransientFetchException('服务器繁忙（HTTP $statusCode）');
+    }
+    throw ParseException('HTTP $statusCode from $url');
+  }
+  if (body.trim().isEmpty) {
+    throw TransientFetchException('服务器返回了空内容');
+  }
+  return body;
+}
+
+/// Decode a Webmasters JSON body, treating an HTML page as a transient
+/// wrong-content failure instead of a raw [FormatException]: the server
+/// intermittently answers the JSON API with a web page (verified Dec 3
+/// — the same call sometimes returns JSON, sometimes `<!DOCTYPE html>`),
+/// and the retry loop needs to recognise that as retryable.
+dynamic decodeJsonBody(String body) {
+  if (body.trimLeft().startsWith('<')) {
+    throw TransientFetchException('服务器返回了网页不是数据');
+  }
+  try {
+    return jsonDecode(body);
+  } on FormatException {
+    throw TransientFetchException('服务器返回了网页不是数据');
+  }
+}
+
+/// Run [attempt], retrying up to [maxAttempts] times (default 3) with
+/// backoff (~1s, then ~2s) when the failure looks transient: dropped
+/// connection, timeout, or a wrong-content response (HTML where JSON
+/// was expected). [ApiNoVideosException] is a valid answer and is
+/// never retried; other [ParseException]s (changed page layout) are
+/// only retried when [retryParseErrors] is true — site HTML pages,
+/// where the server intermittently answers with a redirect/empty body.
+/// After the last attempt the last error is rethrown, so the caller
+/// sees the real reason instead of a generic failure.
+Future<T> fetchWithRetry<T>(
+  Future<T> Function() attempt, {
+  int maxAttempts = 3,
+  bool retryParseErrors = false,
+  Duration Function(int retryIndex)? backoff,
+}) async {
+  assert(maxAttempts >= 1);
+  final delayFor = backoff ?? (int i) => Duration(seconds: 1 << i);
+  Object? lastError;
+  for (var i = 0; i < maxAttempts; i++) {
+    try {
+      return await attempt();
+    } catch (e) {
+      if (e is ApiNoVideosException) rethrow;
+      final transient = asTransientFetchError(e);
+      final parseRetry = retryParseErrors && e is ParseException;
+      if (transient == null && !parseRetry) rethrow;
+      lastError = transient ?? e;
+      if (i < maxAttempts - 1) {
+        await Future.delayed(delayFor(i));
+      }
+    }
+  }
+  throw lastError!;
+}
+
 Future<String> _getString(
   String url, {
   Map<String, String>? extraHeaders,
@@ -78,10 +179,15 @@ Future<String> _getString(
     extraHeaders?.forEach(request.headers.set);
     final response = await request.close().timeout(timeout);
     final body = await response.transform(utf8.decoder).join().timeout(timeout);
-    if (response.statusCode != HttpStatus.ok) {
-      throw ParseException('HTTP ${response.statusCode} from $url');
-    }
-    return body;
+    return checkFetchedBody(
+      statusCode: response.statusCode,
+      body: body,
+      url: url,
+    );
+  } catch (e) {
+    final transient = asTransientFetchError(e);
+    if (transient != null) throw transient;
+    rethrow;
   } finally {
     client.close();
   }
@@ -98,30 +204,37 @@ Future<List<VideoItem>> directSearch(
   int page = 1,
   String ordering = 'mostviewed',
   String period = 'weekly',
+  // Test-only: point the Webmasters call at a local server (unit
+  // tests run a fake server on 127.0.0.1). Production callers never
+  // pass this.
+  String? baseUrl,
 }) async {
   final params = <String, String>{'page': '$page'};
   if (query.isNotEmpty) params['search'] = query;
   if (ordering.isNotEmpty) params['ordering'] = ordering;
   if (period.isNotEmpty) params['period'] = period;
-  final url = '$_base/webmasters/search?${Uri(queryParameters: params).query}';
-  final body = await _getString(url);
-  final data = jsonDecode(body);
-  if (data is! Map || data['videos'] is! List) {
-    if (data is Map) {
-      final code = data['code']?.toString() ?? '';
-      final message = data['message']?.toString() ?? '';
-      if (code.isNotEmpty || message.isNotEmpty) {
-        throw ApiNoVideosException(
-          message.isNotEmpty ? message : 'No videos found (code $code)',
-        );
+  final base = baseUrl ?? _base;
+  final url = '$base/webmasters/search?${Uri(queryParameters: params).query}';
+  return fetchWithRetry(() async {
+    final body = await _getString(url);
+    final data = decodeJsonBody(body);
+    if (data is! Map || data['videos'] is! List) {
+      if (data is Map) {
+        final code = data['code']?.toString() ?? '';
+        final message = data['message']?.toString() ?? '';
+        if (code.isNotEmpty || message.isNotEmpty) {
+          throw ApiNoVideosException(
+            message.isNotEmpty ? message : 'No videos found (code $code)',
+          );
+        }
       }
+      throw ParseException('unexpected Webmasters search shape');
     }
-    throw ParseException('unexpected Webmasters search shape');
-  }
-  return (data['videos'] as List)
-      .whereType<Map<String, dynamic>>()
-      .map(VideoItem.fromJson)
-      .toList();
+    return (data['videos'] as List)
+        .whereType<Map<String, dynamic>>()
+        .map(VideoItem.fromJson)
+        .toList();
+  });
 }
 
 /// Webmasters detail for one video: metadata only, no playable URL.
@@ -131,13 +244,15 @@ Future<List<VideoItem>> directSearch(
 Future<String> directVideoThumb(String viewkey) async {
   final url =
       '$_base/webmasters/video_by_id?id=${Uri.encodeComponent(viewkey)}';
-  final body = await _getString(url);
-  final data = jsonDecode(body);
-  if (data is! Map || data['video'] is! Map<String, dynamic>) {
-    throw ParseException('no video in video_by_id for $viewkey');
-  }
-  final video = VideoItem.fromJson(data['video'] as Map<String, dynamic>);
-  return video.thumb;
+  return fetchWithRetry(() async {
+    final body = await _getString(url);
+    final data = decodeJsonBody(body);
+    if (data is! Map || data['video'] is! Map<String, dynamic>) {
+      throw ParseException('no video in video_by_id for $viewkey');
+    }
+    final video = VideoItem.fromJson(data['video'] as Map<String, dynamic>);
+    return video.thumb;
+  });
 }
 
 /// Extract the `var flashvars_<n> = {...};` object with a balanced-brace
@@ -399,11 +514,11 @@ Future<Map<String, String>> directPreviewUrls({
   int page = 1,
   String? ordering,
 }) async {
-  // One retry: the site intermittently answers the first request with a
-  // 302/empty body (seen live in the sandbox 2026-11-22) and the retry
-  // succeeds, so a single failed fetch must not mean "no previews".
-  for (var attempt = 0; attempt < 2; attempt++) {
-    try {
+  // Previews are a bonus: a failed fetch means "no previews", never an
+  // error — but the shared retry still applies first, so one flaky
+  // response does not lose the whole map.
+  try {
+    return await fetchWithRetry(() async {
       final html = await _getString(
         mobileListUrl(
           query: query,
@@ -440,12 +555,10 @@ Future<Map<String, String>> directPreviewUrls({
         }
       }
       return found;
-    } catch (_) {
-      if (attempt == 1) return {};
-      await Future.delayed(const Duration(milliseconds: 500));
-    }
+    }, retryParseErrors: true);
+  } catch (_) {
+    return {};
   }
-  return {};
 }
 
 /// One parsed mobile search page (v0.2.4): the videos in site order plus
@@ -615,26 +728,17 @@ Future<SiteSearchPage> directSiteSearch(
   final params = <String, String>{'search': query, 'page': '$page'};
   if (ordering.isNotEmpty) params['o'] = ordering;
   final url = '$_base/video/search?${Uri(queryParameters: params).query}';
-  // One retry: the site intermittently answers the first request with a
-  // 302/empty body (seen live with the preview fetch), so a single
-  // failed fetch must not mean "no results".
-  ParseException? lastError;
-  for (var attempt = 0; attempt < 2; attempt++) {
-    try {
-      final html = await _getString(
-        url,
-        userAgent: _mobileUserAgent,
-        extraHeaders: {HttpHeaders.refererHeader: '$_base/'},
-      );
-      return parseSiteSearch(html);
-    } on ParseException catch (e) {
-      lastError = e;
-      if (attempt == 0) {
-        await Future.delayed(const Duration(milliseconds: 500));
-      }
-    }
-  }
-  throw lastError ?? ParseException('site search failed');
+  // The shared retry covers the site's intermittent 302/empty-body
+  // answers (seen live with the preview fetch); a changed page layout
+  // still surfaces after the retries.
+  return fetchWithRetry(() async {
+    final html = await _getString(
+      url,
+      userAgent: _mobileUserAgent,
+      extraHeaders: {HttpHeaders.refererHeader: '$_base/'},
+    );
+    return parseSiteSearch(html);
+  }, retryParseErrors: true);
 }
 
 /// Parse the main video list out of a mobile home page
@@ -737,23 +841,14 @@ SiteSearchPage parseSiteHome(String html) {
 /// Throws [ParseException] when the fetch fails or no cards are found,
 /// so the caller can show its own friendly error.
 Future<SiteSearchPage> directSiteHome({int page = 1}) async {
-  ParseException? lastError;
-  for (var attempt = 0; attempt < 2; attempt++) {
-    try {
-      final html = await _getString(
-        mobileListUrl(page: page),
-        userAgent: _mobileUserAgent,
-        extraHeaders: {HttpHeaders.refererHeader: '$_base/'},
-      );
-      return parseSiteHome(html);
-    } on ParseException catch (e) {
-      lastError = e;
-      if (attempt == 0) {
-        await Future.delayed(const Duration(milliseconds: 500));
-      }
-    }
-  }
-  throw lastError ?? ParseException('site home failed');
+  return fetchWithRetry(() async {
+    final html = await _getString(
+      mobileListUrl(page: page),
+      userAgent: _mobileUserAgent,
+      extraHeaders: {HttpHeaders.refererHeader: '$_base/'},
+    );
+    return parseSiteHome(html);
+  }, retryParseErrors: true);
 }
 
 /// Balanced-<ul> extraction that returns null instead of throwing,
@@ -928,23 +1023,14 @@ Future<SiteSearchPage> directAuthorVideos(
       authorPath.startsWith('/pornstar/');
   final sort = isVideosPage ? ordering.siteValue : null;
   final url = '$base?page=$page${sort != null ? '&o=$sort' : ''}';
-  ParseException? lastError;
-  for (var attempt = 0; attempt < 2; attempt++) {
-    try {
-      final html = await _getString(
-        url,
-        userAgent: _mobileUserAgent,
-        extraHeaders: {HttpHeaders.refererHeader: '$_base/'},
-      );
-      return parseAuthorList(html);
-    } on ParseException catch (e) {
-      lastError = e;
-      if (attempt == 0) {
-        await Future.delayed(const Duration(milliseconds: 500));
-      }
-    }
-  }
-  throw lastError ?? ParseException('author videos failed');
+  return fetchWithRetry(() async {
+    final html = await _getString(
+      url,
+      userAgent: _mobileUserAgent,
+      extraHeaders: {HttpHeaders.refererHeader: '$_base/'},
+    );
+    return parseAuthorList(html);
+  }, retryParseErrors: true);
 }
 
 /// The current video's author, from the desktop detail page's "about"
