@@ -7,6 +7,7 @@ Python 3.11+ host (Cloady / Render / any VPS) with a single command:
 `PORT=8080 python3 server.py`.
 
 Endpoints (all JSON, CORS open for the app):
+  GET /                            -> {"ok": true, ...} (root, for host health checks)
   GET /health                      -> {"ok": true, ...}
   GET /api/home?page=1             -> most-viewed this week (Webmasters)
   GET /api/search?q=...&page=1     -> Webmasters search, 30/page
@@ -82,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path, qs = self._query()
         try:
-            if path == "/health":
+            if path in ("/", "/health"):
                 self._send(200, {"ok": True, "service": "ph-parser", "time": int(time.time())})
             elif path == "/api/home":
                 page = self._int(qs, "page", 1)
