@@ -443,7 +443,15 @@ def category_videos(category_id, page=1):
 def _verify_hls(url, viewkey):
     """GET the HLS master playlist (~235 bytes). Returns True only if the
     CDN answers 200 with a real playlist. This is the gate that keeps dead
-    URLs out of the API response (see video_sources for why it exists)."""
+    URLs out of the API response (see video_sources for why it exists).
+
+    Only ev-h is accepted: hv-h verifies (200) from datacenter IPs like
+    this server's, but answers 410 Gone from residential/phone IPs, so a
+    server-side check cannot vouch for it — the phone's player gets 410
+    and fails to start (seen 2026-12-04 on ph630963814327c: backend
+    returned hv-h as 'verified', sandbox + phone both got 410)."""
+    if "://hv-h." in url:
+        return False
     headers = dict(DEFAULT_HEADERS)
     headers["Origin"] = BASE
     headers["Referer"] = BASE + "/view_video.php?viewkey=" + viewkey
@@ -648,6 +656,13 @@ def video_sources(viewkey, max_attempts=10):
       The ev-h share per fetch has dropped to ~20-40% (it was ~50% when
       first measured), so 5 sequential attempts failed ~17-33% of videos;
       10 attempts cut that to ~3-11% and a round takes ~2s instead of ~9s.
+      2026-12-04: hv-h is now rejected outright in _verify_hls, not just
+      on a failed GET — it verifies (200) from datacenter IPs like this
+      server's but 410s from residential/phone IPs, so a server-side
+      check cannot vouch for it (ph630963814327c came back hv-h as
+      'verified' and the phone's player failed to start). Only ev-h
+      is returned; when all 10 attempts are hv-h the call raises and
+      the app falls back to its own (phone-side) verification.
     """
     per_round = 5
     rounds = (max_attempts + per_round - 1) // per_round
