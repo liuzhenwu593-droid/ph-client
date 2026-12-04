@@ -15,6 +15,8 @@ Endpoints (all JSON, CORS open for the app):
   GET /api/category?id=37&page=1   -> videos in one category (site list)
   GET /api/video?viewkey=...       -> metadata + playable HLS sources
   GET /api/video_by_id?id=...     -> metadata only
+  GET /api/author?path=/pornstar/eva-elfie&page=1&ordering=mostRecent
+    -> one author's videos + preview clips (mobile author page)
 
 Media (thumbs, m3u8, .ts segments) is NEVER proxied through here: the app
 loads it straight from phncdn.com. This backend only moves kilobytes of
@@ -119,6 +121,16 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "missing viewkey"})
                     return
                 self._send(200, _cached_video(viewkey))
+            elif path == "/api/author":
+                apath = qs.get("path", [""])[0]
+                if not apath or not apath.startswith(
+                    ("/channels/", "/model/", "/users/", "/pornstar/")
+                ):
+                    self._send(400, {"error": "missing or invalid path"})
+                    return
+                page = self._int(qs, "page", 1)
+                ordering = qs.get("ordering", ["mostRecent"])[0]
+                self._send(200, ph_parse.author_videos(apath, page, ordering))
             else:
                 self._send(404, {"error": "not found", "path": path})
         except ph_parse.ParseError as exc:

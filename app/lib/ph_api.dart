@@ -4,7 +4,8 @@
 ///
 /// Backend contract (backend/server.py): GET {base}/api/home,
 /// /api/search?q=&page=, /api/video?viewkey=, /api/categories,
-/// /api/category?id=&page= — all JSON, same shapes as the models here.
+/// /api/category?id=&page=, /api/author?path=&page=&ordering= — all
+/// JSON, same shapes as the models here.
 /// The backend only returns verified-playable HLS URLs (it retries until
 /// the master playlist GETs 200), so the app can trust backend sources
 /// without re-verifying them.
@@ -404,12 +405,14 @@ class PhApi {
     return items;
   }
 
-  /// One author's videos (v0.2.8): direct parsing only — the backend
-  /// has no /api/author endpoint. The preview clip map from the same
-  /// fetch goes into the preview cache so the author page does not
-  /// fetch the same page a second time. An empty list is NOT an error
-  /// here (the author may genuinely have no videos on this page); the
-  /// page shows its empty state. Only a fetch/parse failure throws.
+  /// One author's videos (v0.2.8): backend first (when configured),
+  /// direct parsing as fallback — the phone's VPN node often gets a
+  /// block page for the direct author-page fetch, while the backend
+  /// fetches it fine. The preview clip map from the same fetch goes
+  /// into the preview cache so the author page does not fetch the same
+  /// page a second time. An empty list is NOT an error here (the
+  /// author may genuinely have no videos on this page); the page shows
+  /// its empty state. Only a fetch/parse failure throws.
   ///
   /// Sorting (v0.2.10): [ordering] is passed to the site fetch for
   /// /model and /pornstar (server-side ?o=mv/?o=lg); for /channels and
@@ -428,6 +431,31 @@ class PhApi {
       if (cached != null) return cached;
     }
     late final List<VideoItem> items;
+    if (usesBackend) {
+      try {
+        final data = await _getBackendJson(
+          '/api/author?path=${Uri.encodeQueryComponent(authorPath)}'
+          '&page=$page&ordering=${ordering.name}',
+        );
+        items = _videosFrom(data);
+        final previews = data['previews'];
+        if (previews is Map<String, dynamic> && previews.isNotEmpty) {
+          _previewCache[_previewKey(
+                authorPath: authorPath,
+                page: page,
+                ordering: ordering.name,
+              )] =
+              _PreviewEntry(
+                fetchedAt: DateTime.now().millisecondsSinceEpoch,
+                urls: previews.map((k, v) => MapEntry(k, v.toString())),
+              );
+        }
+        lists.put(key, items);
+        return items;
+      } on ApiException {
+        // Fall through to direct parsing below.
+      }
+    }
     try {
       final authorPage = await direct.directAuthorVideos(
         authorPath,

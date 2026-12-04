@@ -260,19 +260,53 @@ def site_home(page=1):
     raise last or ParseError("site home failed")
 
 
+_JAV_WORD = re.compile(r"\bjav\b", re.IGNORECASE)
+
+
+def is_japanese(video):
+    """True if a video looks Japanese. API videos carry categories/tags;
+    site cards carry neither, so those are judged by title alone.
+    Applied to the HOME feed only (see home()) — search, categories
+    and author pages are untouched."""
+    for c in video.get("categories") or []:
+        if str(c).strip().lower() == "japanese":
+            return True
+    # Tags are free-form phrases ("japanese hottie", "japanese
+    # schoolgirl", "japanese uncensored"), so substring, not exact
+    # match — exact match leaked 4/30 Japanese videos in a live check.
+    for t in video.get("tags") or []:
+        if "japanese" in str(t).lower():
+            return True
+    title = video.get("title") or ""
+    for ch in title:
+        if "\u3040" <= ch <= "\u30ff":  # hiragana / katakana
+            return True
+    low = title.lower()
+    if "japanese" in low:
+        return True
+    if _JAV_WORD.search(title):
+        return True
+    return False
+
+
 def home(page=1):
     """Home feed: most-viewed THIS WEEK from the mobile site home page
     (?o=mv&t=w) — the Webmasters API cannot do weekly most-viewed with
     an empty search (period=weekly returns code 2001). Falls back to the
-    API all-time most-viewed when the site parse fails."""
+    API all-time most-viewed when the site parse fails. Japanese videos
+    are filtered out of both sources (see is_japanese); the list is
+    never topped up from page 2, so it may come back shorter than 30 —
+    and never contains a Japanese video to fill it."""
     try:
-        return site_home(page)
+        result = site_home(page)
+        result["videos"] = [v for v in result["videos"] if not is_japanese(v)]
+        if result["videos"]:
+            return result
     except ParseError:
         pass
     result = search("", page, "mostviewed", "")
-    if result["videos"]:
-        return result
-    raise ParseError("home: no videos from site or API")
+    result["videos"] = [v for v in result["videos"] if not is_japanese(v)]
+    return result
 
 
 def categories():
@@ -438,6 +472,142 @@ def category_videos(category_id, page=1):
             if attempt == 0:
                 time.sleep(0.5)
     raise last or ParseError("category page failed")
+
+
+def _parse_author_cards(section):
+    """One author-list section's cards, in page order. Mirror of
+    app/lib/ph_parse.dart _parseAuthorCards: both duration/views markup
+    variants accepted (channel/user: span.time + div.views;
+    model/pornstar: span.bgEffect time + div.videoViews). Returns
+    (videos, previews) — previews maps viewkey -> data-webm clip URL."""
+    videos = []
+    previews = {}
+    for m in re.finditer(
+        r'<li\b[^>]*data-video-vkey="([0-9a-z]+)"[^>]*>.*?</li>',
+        section,
+        re.S,
+    ):
+        block = m.group(0)
+        vkey = m.group(1)
+        title_m = re.search(r'alt="([^"]+)"', block)
+        title = _unescape_html(title_m.group(1)).strip() if title_m else ""
+        if not title:
+            title_m = re.search(
+                r'<div class="title">\s*<a[^>]*>(.*?)</a>', block, re.S
+            )
+            title = (
+                _unescape_html(re.sub(r"<[^>]*>", "", title_m.group(1)).strip())
+                if title_m
+                else ""
+            )
+        if not title:
+            continue
+        thumb_m = re.search(
+            r'data-poster="(https://[^"]*phncdn[^"]*)"', block
+        ) or re.search(r'src="(https://[^"]*phncdn[^"]*)"', block)
+        thumb = _unescape_html(thumb_m.group(1)) if thumb_m else ""
+        dur_m = re.search(
+            r'class="bgEffect time">([^<]+)<', block
+        ) or re.search(r'<span class="time">([^<]+)</span>', block)
+        duration = dur_m.group(1).strip() if dur_m else ""
+        views = 0
+        views_m = re.search(
+            r'class="videoViews">.*?([\d.,]+)\s*([KM])?<', block, re.S
+        ) or re.search(r'<div class="views">\s*([\d.,]+)\s*([KM])?', block)
+        if views_m:
+            views = _parse_views(
+                (views_m.group(1) or "") + (views_m.group(2) or "")
+            )
+        webm_m = re.search(r'data-webm="([^"]+)"', block)
+        if webm_m and "_fb.mp4" in webm_m.group(1):
+            previews[vkey] = _unescape_html(webm_m.group(1))
+        videos.append(
+            {
+                "viewkey": vkey,
+                "title": title,
+                "duration": duration,
+                "views": views,
+                "rating": 0,
+                "thumb": thumb,
+                "url": BASE + "/view_video.php?viewkey=" + vkey,
+                "publish_date": "",
+                "tags": [],
+                "categories": [],
+                "pornstars": [],
+            }
+        )
+    return videos, previews
+
+
+def parse_author_list(html):
+    """Main video list out of a mobile author page (v0.2.8). Mirror of
+    app/lib/ph_parse.dart parseAuthorList: section priority
+    mostRecentSection -> mostRecentVideosSection -> uploadedVideosSection
+    -> first non-shorties videoList <ul>. Returns (videos, previews).
+    Raises ParseError when no list section or no cards are found."""
+    candidates = []
+    for pattern in (
+        r'<ul[^>]*id="mostRecentSection"[^>]*>',
+        r'<ul[^>]*id="mostRecentVideosSection"[^>]*>',
+        r'<ul[^>]*id="uploadedVideosSection"[^>]*>',
+    ):
+        section = _balanced_ul(html, pattern)
+        if section is not None:
+            candidates.append(section)
+    if not candidates:
+        # Generic fallback: first videoList <ul> that is not the shorties
+        # strip (modelShorties__recent__videos).
+        for m in re.finditer(
+            r'<ul[^>]*class="[^"]*videoList[^"]*"[^>]*>', html
+        ):
+            if "modelShorties" in m.group(0):
+                continue
+            section = _balanced_ul(html, re.escape(m.group(0)))
+            if section is not None:
+                candidates.append(section)
+            break
+    for section in candidates:
+        videos, previews = _parse_author_cards(section)
+        if videos:
+            return videos, previews
+    raise ParseError("author video list not found")
+
+
+_AUTHOR_ORDERING = {"mostRecent": None, "mostViewed": "mv", "longest": "lg"}
+_AUTHOR_PREFIXES = ("/channels/", "/model/", "/users/", "/pornstar/")
+
+
+def author_videos(path, page=1, ordering="mostRecent"):
+    """One author's videos via their mobile profile page (v0.2.8/2.10).
+    Mirror of app/lib/ph_parse.dart directAuthorVideos: /model and
+    /pornstar use the /videos subpage with ?o=mv/?o=lg server-side
+    sorting; /channels and /users list on the profile page (no
+    server-side sort — the app sorts client-side). One retry, like
+    site_home. Returns {"videos": [...], "previews": {...}, "page": N}."""
+    if not path.startswith(_AUTHOR_PREFIXES):
+        raise ParseError(f"invalid author path: {path}")
+    is_videos_page = path.startswith(("/model/", "/pornstar/"))
+    base = BASE + path + "/videos" if is_videos_page else BASE + path
+    sort = _AUTHOR_ORDERING.get(ordering) if is_videos_page else None
+    url = f"{base}?page={page}" + (f"&o={sort}" if sort else "")
+    last = None
+    for attempt in range(2):
+        try:
+            status, body = _get(
+                url,
+                extra_headers={"User-Agent": MOBILE_UA, "Referer": base + "/"},
+            )
+            if status != 200:
+                raise ParseError(f"author page HTTP {status} for {path}")
+            videos, previews = parse_author_list(
+                body.decode("utf-8", errors="ignore")
+            )
+            return {"videos": videos, "previews": previews, "page": page}
+        except ParseError as exc:
+            last = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    raise last or ParseError("author page failed")
 
 
 def _verify_hls(url, viewkey):
