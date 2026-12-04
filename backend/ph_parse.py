@@ -261,16 +261,18 @@ def site_home(page=1):
 
 
 def home(page=1):
-    """Home feed: Webmasters mostviewed WITHOUT period (empty search +
-    period=weekly now returns code 2001), falling back to the mobile
-    site home page when the API fails or returns nothing."""
+    """Home feed: most-viewed THIS WEEK from the mobile site home page
+    (?o=mv&t=w) — the Webmasters API cannot do weekly most-viewed with
+    an empty search (period=weekly returns code 2001). Falls back to the
+    API all-time most-viewed when the site parse fails."""
     try:
-        result = search("", page, "mostviewed", "")
-        if result["videos"]:
-            return result
+        return site_home(page)
     except ParseError:
         pass
-    return site_home(page)
+    result = search("", page, "mostviewed", "")
+    if result["videos"]:
+        return result
+    raise ParseError("home: no videos from site or API")
 
 
 def categories():
