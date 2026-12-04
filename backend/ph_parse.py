@@ -260,31 +260,50 @@ def site_home(page=1):
     raise last or ParseError("site home failed")
 
 
-_JAV_WORD = re.compile(r"\bjav\b", re.IGNORECASE)
+_ASIAN_CATEGORIES = {
+    "asian", "japanese", "chinese", "korean", "thai", "filipino",
+    "vietnamese", "indian", "indonesian", "malaysian", "taiwanese",
+    "cambodian", "laotian", "bangladeshi", "pakistani", "nepali",
+    "mongolian", "singaporean", "sri lankan", "burmese",
+}
+# Words that mark a video Asian in a title or tag phrase. Word-boundary
+# so "india" never matches "indiana" and "china" never matches
+# "chinese" (both spellings are listed separately).
+_ASIAN_WORDS = re.compile(
+    r"\b(asian|japanese|japan|jav|chinese|china|korean|korea|thai|thailand"
+    r"|filipina|filipino|philippines|vietnamese|vietnam|indian|india"
+    r"|indonesian|indonesia|taiwanese|taiwan|hong\s*kong|tokyo|beijing"
+    r"|shanghai|malaysian|malaysia|singaporean|singapore|cambodian"
+    r"|cambodia|laotian|laos|bangladeshi|bangladesh|pakistani|pakistan"
+    r"|nepali|nepal|mongolian|mongolia|sri\s*lankan|sri\s*lanka|burmese"
+    r"|myanmar|khmer)\b",
+    re.IGNORECASE,
+)
 
 
-def is_japanese(video):
-    """True if a video looks Japanese. API videos carry categories/tags;
+def is_asian(video):
+    """True if a video looks Asian. API videos carry categories/tags;
     site cards carry neither, so those are judged by title alone.
     Applied to the HOME feed only (see home()) — search, categories
     and author pages are untouched."""
     for c in video.get("categories") or []:
-        if str(c).strip().lower() == "japanese":
+        if str(c).strip().lower() in _ASIAN_CATEGORIES:
             return True
-    # Tags are free-form phrases ("japanese hottie", "japanese
-    # schoolgirl", "japanese uncensored"), so substring, not exact
-    # match — exact match leaked 4/30 Japanese videos in a live check.
+    # Tags are free-form phrases ("japanese hottie", "asian teen"),
+    # so substring, not exact match — exact match leaked Japanese
+    # videos whose tags are phrases.
     for t in video.get("tags") or []:
-        if "japanese" in str(t).lower():
+        if _ASIAN_WORDS.search(str(t)):
             return True
     title = video.get("title") or ""
     for ch in title:
         if "\u3040" <= ch <= "\u30ff":  # hiragana / katakana
             return True
-    low = title.lower()
-    if "japanese" in low:
-        return True
-    if _JAV_WORD.search(title):
+        if "\u4e00" <= ch <= "\u9fff":  # CJK ideographs (kanji / hanzi)
+            return True
+        if "\uac00" <= ch <= "\ud7a3":  # hangul
+            return True
+    if _ASIAN_WORDS.search(title):
         return True
     return False
 
@@ -293,19 +312,19 @@ def home(page=1):
     """Home feed: most-viewed THIS WEEK from the mobile site home page
     (?o=mv&t=w) — the Webmasters API cannot do weekly most-viewed with
     an empty search (period=weekly returns code 2001). Falls back to the
-    API all-time most-viewed when the site parse fails. Japanese videos
-    are filtered out of both sources (see is_japanese); the list is
+    API all-time most-viewed when the site parse fails. Asian videos
+    are filtered out of both sources (see is_asian); the list is
     never topped up from page 2, so it may come back shorter than 30 —
-    and never contains a Japanese video to fill it."""
+    and never contains an Asian video to fill it."""
     try:
         result = site_home(page)
-        result["videos"] = [v for v in result["videos"] if not is_japanese(v)]
+        result["videos"] = [v for v in result["videos"] if not is_asian(v)]
         if result["videos"]:
             return result
     except ParseError:
         pass
     result = search("", page, "mostviewed", "")
-    result["videos"] = [v for v in result["videos"] if not is_japanese(v)]
+    result["videos"] = [v for v in result["videos"] if not is_asian(v)]
     return result
 
 
