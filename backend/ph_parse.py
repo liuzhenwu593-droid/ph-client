@@ -131,11 +131,12 @@ def search(query="", page=1, ordering="mostviewed", period="weekly"):
         params["search"] = query
     if ordering:
         params["ordering"] = ordering
-    # Period is only honoured with mostviewed + a real query: empty search +
-    # period=weekly now answers {"code":"2001","message":"No Videos found!"},
-    # and toprated/mostrecent + period=weekly return an HTML page instead of
-    # JSON (both verified live 2026-11-25). Every ordering works without it.
-    if period and ordering == "mostviewed" and query:
+    # Period is only honoured with mostviewed: empty search +
+    # period=weekly answers {"code":"2001","message":"No Videos found!"}
+    # (verified live 2026-11-25), and toprated/mostrecent + period=weekly
+    # return an HTML page instead of JSON. period=monthly on an empty
+    # search was verified working 2026-12-09. Every ordering works without it.
+    if period and ordering == "mostviewed":
         params["period"] = period
     url = BASE + "/webmasters/search?" + urllib.parse.urlencode(params)
     data = _get_json(url)
@@ -261,11 +262,12 @@ def site_home(page=1):
 
 
 def home(page=1):
-    """Home feed: Webmasters mostviewed WITHOUT period (empty search +
-    period=weekly now returns code 2001), falling back to the mobile
+    """Home feed: Webmasters mostviewed with period=monthly (empty search +
+    period=monthly verified working 2026-12-09; weekly returned code 2001
+    on empty search as of 2026-11-25), falling back to the mobile
     site home page when the API fails or returns nothing."""
     try:
-        result = search("", page, "mostviewed", "")
+        result = search("", page, "mostviewed", "monthly")
         if result["videos"]:
             return result
     except ParseError:

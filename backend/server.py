@@ -9,7 +9,7 @@ Python 3.11+ host (Cloady / Render / any VPS) with a single command:
 Endpoints (all JSON, CORS open for the app):
   GET /                            -> {"ok": true, ...} (root, for host health checks)
   GET /health                      -> {"ok": true, ...}
-  GET /api/home?page=1             -> most-viewed this week (Webmasters)
+  GET /api/home?page=1             -> most-viewed this month (Webmasters)
   GET /api/search?q=...&page=1     -> Webmasters search, 30/page
   GET /api/categories              -> Webmasters category list
   GET /api/category?id=37&page=1   -> videos in one category (site list)
