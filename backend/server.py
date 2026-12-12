@@ -29,6 +29,7 @@ on every play, never caches URLs across launches.
 
 import json
 import os
+import socket
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -147,8 +148,24 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer that binds IPv6 when given an IPv6 host.
+
+    AlwaysData's User-program sites must listen on the IPv6 address in
+    the IP env var (plus PORT); Cloady/local use 0.0.0.0. The stdlib
+    server defaults to AF_INET, so an IPv6 host needs AF_INET6."""
+
+    daemon_threads = True
+
+    def __init__(self, address, handler):
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
+
+
 if __name__ == "__main__":
+    host = os.environ.get("IP", "0.0.0.0")
     port = int(os.environ.get("PORT", "8080"))
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"ph-parser listening on 0.0.0.0:{port} (stdlib-only, no deps)")
+    server = _Server((host, port), Handler)
+    print(f"ph-parser listening on {host}:{port} (stdlib-only, no deps)")
     server.serve_forever()
