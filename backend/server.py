@@ -18,10 +18,11 @@ Endpoints (all JSON, CORS open for the app):
   GET /api/author?path=/pornstar/eva-elfie&page=1&ordering=mostRecent
     -> one author's videos + preview clips (mobile author page)
 
-Media (thumbs, m3u8, .ts segments) is NEVER proxied through here: the app
-loads it straight from phncdn.com. This backend only moves kilobytes of
-JSON per request, which is why the Cloady free tier's 10 GB/month traffic
-and 4 CPU-hours/month are plenty for personal use.
+The app loads media straight from phncdn.com. The one exception is
+GET /api/hls?u=<phncdn url>: a referer-adding proxy for the HTML room
+game, because browsers cannot set the Referer phncdn requires on .ts
+segments (playlists load, segments 410 without it). It rewrites m3u8
+lines back through itself and streams segments; only *.phncdn.com.
 
 Signed HLS URLs expire 2h after issue; the app fetches /api/video fresh
 on every play, never caches URLs across launches.
@@ -32,6 +33,7 @@ import os
 import socket
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ph_parse
@@ -83,6 +85,88 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             return default
 
+
+    def _proxy_hls(self, qs):
+        target = qs.get("u", [""])[0]
+        host = urllib.parse.urlparse(target).hostname or ""
+        if not (host == "phncdn.com" or host.endswith(".phncdn.com")):
+            self._send(400, {"error": "only phncdn.com urls"})
+            return
+        req = urllib.request.Request(target, headers={
+            "Referer": "https://www.pornhub.com/",
+            "Accept-Encoding": "identity",
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+        })
+        resp = None
+        for attempt in range(4):
+            try:
+                resp = urllib.request.urlopen(req, timeout=30)
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+        with resp:
+            ctype = resp.headers.get("Content-Type", "")
+            if "mpegurl" in ctype or target.split("?")[0].endswith(".m3u8"):
+                raw = b""
+                for attempt in range(4):
+                    try:
+                        chunks = []
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                        break
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        resp = urllib.request.urlopen(req, timeout=30)
+                text = raw.decode("utf-8", "replace")
+                out = []
+                for line in text.splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        absolute = urllib.parse.urljoin(target, line)
+                        line = "/api/hls?u=" + urllib.parse.quote(absolute, safe="")
+                    out.append(line)
+                body = ("\n".join(out) + "\n").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                # Buffer the whole segment with retries before sending
+                # headers, so a truncated upstream read never reaches
+                # the player as a half segment.
+                data = b""
+                for attempt in range(4):
+                    try:
+                        chunks = []
+                        while True:
+                            chunk = resp.read(65536)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                        data = b"".join(chunks)
+                        break
+                    except Exception:
+                        if attempt == 3:
+                            raise
+                        resp = urllib.request.urlopen(req, timeout=30)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype or "video/mp2t")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+
     def do_GET(self):
         path, qs = self._query()
         try:
@@ -132,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
                 page = self._int(qs, "page", 1)
                 ordering = qs.get("ordering", ["mostRecent"])[0]
                 self._send(200, ph_parse.author_videos(apath, page, ordering))
+            elif path == "/api/hls":
+                self._proxy_hls(qs)
             else:
                 self._send(404, {"error": "not found", "path": path})
         except ph_parse.ParseError as exc:
